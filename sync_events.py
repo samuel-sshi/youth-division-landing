@@ -14,31 +14,20 @@ import json
 import re
 import subprocess
 import sys
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 from pathlib import Path
 from urllib.parse import urlparse
 
-# Auth helpers live in the google-workspace skill
-_SCRIPTS_DIR = str(Path.home() / ".hermes/skills/productivity/google-workspace/scripts")
-if _SCRIPTS_DIR not in sys.path:
-    sys.path.insert(0, _SCRIPTS_DIR)
-
-from _hermes_home import get_hermes_home
-from google.oauth2.credentials import Credentials
-from google.auth.transport.requests import Request
-from googleapiclient.discovery import build
-
-HERMES_HOME = get_hermes_home()
-TOKEN_PATH = HERMES_HOME / "google_token.json"
-
-# Sheet ID is intentionally NOT stored in the public repo.
-# The live pipeline reads it from ~/.hermes/oneighty_sheet_id (private),
-# created once with:  echo "<SHEET_ID>" > ~/.hermes/oneighty_sheet_id
-SHEET_ID = (HERMES_HOME / "oneighty_sheet_id").read_text(encoding="utf-8").strip()
 RANGE = "A2:G"  # all data rows, no hard row cap
 
 REPO_DIR = Path.home() / "youth-division-landing"
 EVENTS_FILE = REPO_DIR / "events.json"
+
+# Google Sheets serial dates count days from 1899-12-30.
+SHEETS_EPOCH = date(1899, 12, 30)
+# Serials below this are times / junk, not calendar dates (1900-01-01 == 2).
+MIN_DATE_SERIAL = 1
+MAX_DATE_SERIAL = 2958465  # 9999-12-31
 
 MONTH_MAP = {
     "jan": 1, "januari": 1, "feb": 2, "februari": 2,
@@ -50,6 +39,7 @@ MONTH_MAP = {
 }
 
 TIME_RE = re.compile(r"^(\d{1,2})[:.](\d{2})\s*(?:wib|ist)?$", re.IGNORECASE)
+SERIAL_RE = re.compile(r"^\d+(?:\.\d+)?$")
 
 
 def fail(msg):
@@ -57,12 +47,33 @@ def fail(msg):
     sys.exit(1)
 
 
+def _runtime_config():
+    """Load private auth paths. Kept out of import time so tests can run."""
+    scripts_dir = str(Path.home() / ".hermes/skills/productivity/google-workspace/scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+
+    from _hermes_home import get_hermes_home
+
+    hermes_home = get_hermes_home()
+    token_path = hermes_home / "google_token.json"
+    # Sheet ID is intentionally NOT stored in the public repo.
+    # The live pipeline reads it from ~/.hermes/oneighty_sheet_id (private),
+    # created once with:  echo "<SHEET_ID>" > ~/.hermes/oneighty_sheet_id
+    sheet_id = (hermes_home / "oneighty_sheet_id").read_text(encoding="utf-8").strip()
+    return token_path, sheet_id
+
+
 def get_creds():
+    from google.oauth2.credentials import Credentials
+    from google.auth.transport.requests import Request
+
+    token_path, _sheet_id = _runtime_config()
     try:
-        data = json.loads(TOKEN_PATH.read_text())
+        data = json.loads(token_path.read_text())
         creds = Credentials.from_authorized_user_info(data)
     except FileNotFoundError:
-        fail(f"Google token missing at {TOKEN_PATH} — re-auth the google-workspace skill.")
+        fail(f"Google token missing at {token_path} — re-auth the google-workspace skill.")
     except Exception as e:
         fail(f"Could not load Google credentials: {e}")
     if creds.expired and creds.refresh_token:
@@ -75,27 +86,74 @@ def get_creds():
 
 
 def read_sheet():
+    from googleapiclient.discovery import build
+
     creds = get_creds()
+    _token_path, sheet_id = _runtime_config()
     svc = build("sheets", "v4", credentials=creds)
     try:
+        # UNFORMATTED_VALUE returns the stored serial for date cells, so a
+        # display format like "28 Aug" cannot hide the year.
         result = svc.spreadsheets().values().get(
-            spreadsheetId=SHEET_ID, range=RANGE, valueRenderOption="FORMATTED_VALUE"
+            spreadsheetId=sheet_id,
+            range=RANGE,
+            valueRenderOption="UNFORMATTED_VALUE",
+            dateTimeRenderOption="SERIAL_NUMBER",
         ).execute()
     except Exception as e:
         fail(f"Could not read the events sheet: {e}")
     return result.get("values", [])
 
 
+def cell_text(value):
+    """Normalize a sheet cell to a stripped string."""
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "TRUE" if value else "FALSE"
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value).strip()
+
+
+def sheets_serial_to_date(serial):
+    """Convert a Google Sheets date serial to a date, or None if invalid."""
+    try:
+        serial = float(serial)
+    except (TypeError, ValueError):
+        return None
+    if serial < MIN_DATE_SERIAL or serial > MAX_DATE_SERIAL:
+        return None
+    whole_days = int(serial)
+    try:
+        return SHEETS_EPOCH + timedelta(days=whole_days)
+    except OverflowError:
+        return None
+
+
 def parse_date(raw):
     """Parse a date from the Date cell only (no description fallback).
 
-    Accepts ISO (2026-08-28), day-first (28-08-2026, 28/08/2026),
-    and Indonesian long/short month names (28 Aug, 28 Agustus 2026).
+    Prefers the stored sheet value: a Google Sheets serial number, ISO
+    (2026-08-28), day-first (28-08-2026, 28/08/2026), or a month name
+    that includes a year (28 Aug 2026, 28 Agustus 2026).
+
+    Display strings without a year (e.g. "28 Aug") are rejected. The
+    sync never invents a year from the current date.
     Returns date object or None.
     """
+    if raw is None or isinstance(raw, bool):
+        return None
+
+    if isinstance(raw, (int, float)):
+        return sheets_serial_to_date(raw)
+
     s = str(raw).strip().lower()
     if not s:
         return None
+
+    if SERIAL_RE.match(s):
+        return sheets_serial_to_date(s)
 
     for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%Y/%m/%d"):
         try:
@@ -103,28 +161,23 @@ def parse_date(raw):
         except ValueError:
             pass
 
-    # e.g. "28 Aug" / "28 Agu" -> use current year
-    m = re.match(r"(\d{1,2})\s+([a-z]{3,})$", s)
-    if m:
-        day, mon = int(m.group(1)), m.group(2)
-        mon_num = MONTH_MAP.get(mon)
-        if mon_num:
-            return date(date.today().year, mon_num, day)
-
-    # e.g. "28 Agustus 2026" / "28 Aug 2026"
+    # e.g. "28 Agustus 2026" / "28 Aug 2026" — year is required
     m = re.match(r"(\d{1,2})\s+([a-z]+)\s+(\d{4})$", s)
     if m:
         day, mon, year = int(m.group(1)), m.group(2), int(m.group(3))
         mon_num = MONTH_MAP.get(mon)
         if mon_num:
-            return date(year, mon_num, day)
+            try:
+                return date(year, mon_num, day)
+            except ValueError:
+                return None
 
     return None
 
 
 def normalize_time(raw):
     """Normalize a time value to HH.MM (validated), or pass text through."""
-    s = str(raw).strip()
+    s = cell_text(raw)
     if not s:
         return ""
 
@@ -160,7 +213,7 @@ def normalize_link(raw):
     Control/whitespace chars are stripped first — browsers ignore them inside
     a URL scheme, so 'java\\tscript:alert(1)' must not smuggle a scheme past.
     """
-    s = re.sub(r"[\x00-\x1f\x7f]", "", str(raw))
+    s = re.sub(r"[\x00-\x1f\x7f]", "", cell_text(raw))
     s = s.strip()
     if not s:
         return ""
@@ -187,31 +240,36 @@ def parse_rows(rows):
     """Convert raw sheet rows into a list of event dicts."""
     events = []
     for i, row in enumerate(rows):
-        row = (row + [""] * 7)[:7]
+        row = list(row) + [""] * 7
+        row = row[:7]
         date_raw, name, time_raw, location, desc, link, published = row
 
-        if not name.strip() and not date_raw.strip():
+        name = cell_text(name)
+        date_display = cell_text(date_raw)
+        if not name and not date_display:
             continue
 
-        is_published = published.strip().upper() != "FALSE"
+        is_published = cell_text(published).upper() != "FALSE"
         if not is_published:
             continue
 
         d = parse_date(date_raw)
         if d is None:
             print(f"  ⚠️  row {i+2}: skipping — bad date '{date_raw}' "
-                  f"(use YYYY-MM-DD in the Date cell)", file=sys.stderr)
+                  f"(need a stored date with a year, e.g. YYYY-MM-DD)", file=sys.stderr)
             continue
 
-        ev = {"name": name.strip(), "date": d.isoformat()}
+        ev = {"name": name, "date": d.isoformat()}
         t = normalize_time(time_raw)
         if t:
             ev["time"] = t
-        if location.strip():
-            ev["location"] = location.strip()
-        if desc.strip():
-            ev["description"] = desc.strip()
-        if link.strip():
+        location = cell_text(location)
+        if location:
+            ev["location"] = location
+        desc = cell_text(desc)
+        if desc:
+            ev["description"] = desc
+        if cell_text(link):
             ev["link"] = normalize_link(link)
 
         events.append(ev)
