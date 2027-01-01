@@ -65,7 +65,9 @@ Google Sheets ──(hourly cron)──> sync_events.py ──> events.json ─�
 
 1. **`sync_events.py`** reads the sheet, filters `Published != FALSE`,
    normalizes dates/times, writes `events.json` (sorted ascending), and
-   pushes to `gh-pages` if anything changed.
+   pushes to `gh-pages` if anything changed. Date cells are read as stored
+   values (serial numbers), so a display format like `28 Aug` still keeps
+   the real year. The sync never fills in a missing year.
 2. A cron wrapper invokes the sync script with the google-workspace
    Python environment.
 3. **Cron job** (`ONEIGHTY Events Sync`) runs the script every hour.
